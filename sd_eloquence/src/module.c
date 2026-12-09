@@ -33,16 +33,8 @@ static AudioSink    g_sink;
 static SynthWorker *g_worker = NULL;
 static _Atomic uint32_t g_job_seq = 0;
 
-/* speech-dispatcher session state.  SSIP's SET RATE / PITCH / VOLUME
- * are global per session and must survive voice and language changes;
- * INT_MIN = not yet set by the client (preset default wins). */
-static int g_spd_rate   = INT_MIN;
-static int g_spd_pitch  = INT_MIN;
-static int g_spd_volume = INT_MIN;
-
-int spd_session_rate(void)   { return g_spd_rate;   }
-int spd_session_pitch(void)  { return g_spd_pitch;  }
-int spd_session_volume(void) { return g_spd_volume; }
+static SpdSettings g_settings = { .rate = INT_MIN, .pitch = INT_MIN, .volume = INT_MIN };
+static int g_closing;
 
 static int enter_data_dir(char **errmsg) {
     char p[1024];
@@ -114,6 +106,8 @@ int module_init(char **msg) {
     voice_activate(&g_engine.api, g_engine.h, g_cfg.default_voice_slot,
                    INT_MIN, INT_MIN, INT_MIN, &g_cfg);
     g_engine.current_voice_slot = g_cfg.default_voice_slot;
+    g_settings.voice_slot = g_cfg.default_voice_slot;
+    g_settings.dialect = g_engine.current_dialect;
 
     char *re_err = NULL;
     g_resampler = resampler_new(g_engine.sample_rate_hz, g_cfg.resample_rate,
@@ -153,6 +147,12 @@ int module_init(char **msg) {
 }
 
 int module_close(void) {
+    /* QUIT can be read by module_tts_output_server inside an ECI callback. */
+    if (g_worker && worker_busy(g_worker)) {
+        g_closing = 1;
+        worker_request_stop(g_worker);
+        return 0;
+    }
     worker_destroy(g_worker);
     g_worker = NULL;
     audio_sink_dispose(&g_sink);
@@ -176,19 +176,25 @@ int  module_speak(char *d, size_t b, SPDMessageType t) {
 }
 
 void module_speak_sync(const char *d, size_t bytes, SPDMessageType t) {
-    if (!g_worker) {
+    if (!g_worker || g_closing) {
         module_speak_error();
         return;
     }
     uint32_t seq = atomic_fetch_add(&g_job_seq, 1) + 1;
-    synth_job *job = ssml_parse(d, bytes, t, g_engine.current_dialect, seq);
+    synth_job *job = ssml_parse(d, bytes, t, g_settings.dialect, seq);
     if (!job) {
         module_speak_error();
         return;
     }
+    job->settings = g_settings;
     module_speak_ok();
     module_report_event_begin();
     worker_submit(g_worker, job);
+    if (g_closing && !worker_busy(g_worker)) {
+        /* The nested QUIT has already been acknowledged by libspeechd_module. */
+        module_close();
+        exit(EXIT_SUCCESS);
+    }
 }
 
 void module_speak_begin(void) {}
@@ -209,36 +215,19 @@ size_t module_pause(void) {
 int module_set(const char *var, const char *val) {
     if (!g_worker || !var || !val) return 0;
 
-    /* Re-applies the current voice slot with the session rate/pitch/volume.
-     * Called after any change that needs the engine's voice params back
-     * in sync with the SSIP session (rate/pitch/volume update, voice
-     * switch, language switch).  Using session globals here means a SET
-     * VOICE_TYPE / SET LANGUAGE that arrives after SET RATE doesn't wipe
-     * the rate -- speech-dispatcher sends those in arbitrary order per
-     * utterance. */
-    #define REAPPLY_VOICE() \
-        voice_activate(&g_engine.api, g_engine.h, g_engine.current_voice_slot, \
-                       g_spd_rate, g_spd_pitch, g_spd_volume, &g_cfg)
-
-    if (!strcasecmp(var, "rate"))   { g_spd_rate   = atoi(val); REAPPLY_VOICE(); return 0; }
-    if (!strcasecmp(var, "pitch"))  { g_spd_pitch  = atoi(val); REAPPLY_VOICE(); return 0; }
-    if (!strcasecmp(var, "volume")) { g_spd_volume = atoi(val); REAPPLY_VOICE(); return 0; }
+    /* SET can arrive while the current job is delivering audio. Only update
+     * the settings for future jobs here; ECI calls belong to synthesis. */
+    if (!strcasecmp(var, "rate"))   { g_settings.rate = atoi(val); return 0; }
+    if (!strcasecmp(var, "pitch"))  { g_settings.pitch = atoi(val); return 0; }
+    if (!strcasecmp(var, "volume")) { g_settings.volume = atoi(val); return 0; }
     if (!strcasecmp(var, "voice_type")) {
         int slot = voice_find_by_voice_type(val);
-        if (slot >= 0) {
-            g_engine.current_voice_slot = slot;
-            REAPPLY_VOICE();
-        }
+        if (slot >= 0) g_settings.voice_slot = slot;
         return 0;
     }
     if (!strcasecmp(var, "language")) {
         const LangEntry *L = lang_by_iso(val);
-        if (L && L->eci_dialect != g_engine.current_dialect) {
-            engine_switch_language(&g_engine, L->eci_dialect);
-            /* Apple's engine sometimes resets voice params when the
-             * dialect changes; re-apply to be sure. */
-            REAPPLY_VOICE();
-        }
+        if (L) g_settings.dialect = L->eci_dialect;
         return 0;
     }
     if (!strcasecmp(var, "synthesis_voice")) {
@@ -255,21 +244,15 @@ int module_set(const char *var, const char *val) {
             }
         }
         if (matched < 0) return 0;
-        g_engine.current_voice_slot = matched;
-        REAPPLY_VOICE();
+        g_settings.voice_slot = matched;
         if (val[name_len] == '-' && val[name_len + 1]) {
             const LangEntry *L = lang_by_iso(val + name_len + 1);
-            if (L && L->eci_dialect != g_engine.current_dialect) {
-                engine_switch_language(&g_engine, L->eci_dialect);
-                REAPPLY_VOICE();
-            }
+            if (L) g_settings.dialect = L->eci_dialect;
         }
         return 0;
     }
-    #undef REAPPLY_VOICE
     if (!strcasecmp(var, "punctuation_mode")) {
-        int mode = !strcasecmp(val, "all") ? 2 : 0;
-        g_engine.api.SetParam(g_engine.h, eciTextMode, mode);
+        g_settings.text_mode = !strcasecmp(val, "all") ? 2 : 0;
         return 0;
     }
     return 0;
