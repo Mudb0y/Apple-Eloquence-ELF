@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * synth/worker.c -- dedicated synth thread + job queue.
+ * synth/worker.c -- synchronous synthesis and pending jobs.
  *
  * Copyright (C) 2026 Mudb0y / Stas Przecinek
  */
@@ -12,13 +12,11 @@
 #include "../filters/filters.h"
 #include "../eci/voices.h"
 #include "../eci/languages.h"
-#include "../spd_session.h"
 
 #include <speech-dispatcher/spd_module_main.h>
 
 #include <iconv.h>
 #include <limits.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,13 +31,9 @@ struct SynthWorker {
     AudioSink        *sink;
     const EloqConfig *cfg;
 
-    pthread_t         thread;
-    pthread_mutex_t   lock;
-    pthread_cond_t    cv;
     synth_job        *head;
     synth_job        *tail;
-
-    _Atomic int       running;
+    int               busy;
     _Atomic int       stop_requested;
     _Atomic int       paused;
     _Atomic uint32_t  current_job_seq;
@@ -63,7 +57,7 @@ static enum ECICallbackReturn eci_callback(ECIHand h, enum ECIMessage msg,
         if (lParam <= 0) return eciDataProcessed;
         if (lParam > PCM_CHUNK_SAMPLES) lParam = PCM_CHUNK_SAMPLES;
         audio_sink_push(w->sink, g_pcm_chunk, (int)lParam);
-        return eciDataProcessed;
+        return atomic_load(&w->stop_requested) ? eciDataAbort : eciDataProcessed;
     }
 
     if (msg == eciIndexReply) {
@@ -158,13 +152,14 @@ static void exec_break_frame(SynthWorker *w, synth_frame *f) {
 
 static void exec_job(SynthWorker *w, synth_job *j) {
     atomic_store(&w->current_job_seq, j->seq);
-    /* Clear any stop signal left over from a previous cancel that targeted
-     * an already-finished job. Without this, a fast-cancel-then-speak from
-     * Orca (e.g. holding Tab) can land between exec_job returning and the
-     * next dequeue, leaving stop_requested=1 — which would otherwise abort
-     * this fresh utterance before any audio is generated. The signal that
-     * matters for THIS job is set after this point by worker_request_stop. */
     atomic_store(&w->stop_requested, 0);
+    atomic_store(&w->paused, 0);
+    const SpdSettings *settings = &j->settings;
+    engine_switch_language(w->engine, settings->dialect);
+    voice_activate(&w->engine->api, w->engine->h, settings->voice_slot,
+                   settings->rate, settings->pitch, settings->volume, w->cfg);
+    w->engine->current_voice_slot = settings->voice_slot;
+    w->engine->api.SetParam(w->engine->h, eciTextMode, settings->text_mode);
 
     int saved_dialect_stack[16] = { 0 };
     int saved_voice_stack[16] = { 0 };
@@ -220,8 +215,7 @@ static void exec_job(SynthWorker *w, synth_job *j) {
                 if (voice_top + 1 < (int)(sizeof(saved_voice_stack)/sizeof(int))) {
                     saved_voice_stack[++voice_top] = w->engine->current_voice_slot;
                     voice_activate(&w->engine->api, w->engine->h, f->u.voice.slot,
-                                   spd_session_rate(), spd_session_pitch(),
-                                   spd_session_volume(), w->cfg);
+                                   settings->rate, settings->pitch, settings->volume, w->cfg);
                     w->engine->current_voice_slot = f->u.voice.slot;
                 }
                 break;
@@ -229,8 +223,7 @@ static void exec_job(SynthWorker *w, synth_job *j) {
                 if (voice_top >= 0) {
                     int s = saved_voice_stack[voice_top--];
                     voice_activate(&w->engine->api, w->engine->h, s,
-                                   spd_session_rate(), spd_session_pitch(),
-                                   spd_session_volume(), w->cfg);
+                                   settings->rate, settings->pitch, settings->volume, w->cfg);
                     w->engine->current_voice_slot = s;
                 }
                 break;
@@ -291,41 +284,18 @@ static void exec_job(SynthWorker *w, synth_job *j) {
     }
     fflush(stdout);
 
-    if (atomic_load(&w->stop_requested))
-        module_report_event_stop();
-    else
+    if (atomic_load(&w->stop_requested)) {
+        engine_stop(w->engine);
+        if (atomic_load(&w->paused)) module_report_event_pause();
+        else module_report_event_stop();
+    } else {
         module_report_event_end();
+    }
 
     marks_release_job(j->seq);
     synth_job_free(j);
 
     atomic_store(&w->stop_requested, 0);
-}
-
-static void *worker_main(void *ud) {
-    SynthWorker *w = ud;
-    while (atomic_load(&w->running)) {
-        pthread_mutex_lock(&w->lock);
-        while (atomic_load(&w->running) && !w->head)
-            pthread_cond_wait(&w->cv, &w->lock);
-        synth_job *j = w->head;
-        if (j) {
-            w->head = j->next;
-            if (!w->head) w->tail = NULL;
-            j->next = NULL;
-        }
-        pthread_mutex_unlock(&w->lock);
-        if (!j) continue;
-
-        /* No pre-exec stop-flag check here: worker_request_stop drains
-         * the queue itself (reporting event_stop for each job already
-         * queued at cancel time), so anything we successfully dequeue is
-         * a post-cancel submission. exec_job clears stop_requested at
-         * entry to absorb any signal left over from a cancel that landed
-         * after the previous job already finished naturally. */
-        exec_job(w, j);
-    }
-    return NULL;
 }
 
 SynthWorker *worker_create(EciEngine *engine, AudioSink *sink, const EloqConfig *cfg) {
@@ -334,69 +304,58 @@ SynthWorker *worker_create(EciEngine *engine, AudioSink *sink, const EloqConfig 
     w->engine = engine;
     w->sink = sink;
     w->cfg  = cfg;
-    pthread_mutex_init(&w->lock, NULL);
-    pthread_cond_init(&w->cv, NULL);
-    atomic_store(&w->running, 1);
     g_worker = w;
     /* Re-register the engine callback to point at OUR callback.
      * engine_open may have wired a different one (or NULL); we always own it
      * once a worker is created. */
     engine->api.RegisterCallback(engine->h, eci_callback, NULL);
     engine->api.SetOutputBuffer(engine->h, PCM_CHUNK_SAMPLES, g_pcm_chunk);
-    if (pthread_create(&w->thread, NULL, worker_main, w) != 0) {
-        free(w);
-        g_worker = NULL;
-        return NULL;
-    }
     return w;
 }
 
 void worker_submit(SynthWorker *w, synth_job *job) {
-    pthread_mutex_lock(&w->lock);
     job->next = NULL;
     if (w->tail) w->tail->next = job;
     else         w->head = job;
     w->tail = job;
-    pthread_cond_signal(&w->cv);
-    pthread_mutex_unlock(&w->lock);
+
+    /* module_tts_output_server processes pending commands between PCM chunks.
+     * A nested SPEAK queues its job; only the outer call drains the queue. */
+    if (w->busy) return;
+    w->busy = 1;
+    while (w->head) {
+        synth_job *next = w->head;
+        w->head = next->next;
+        if (!w->head) w->tail = NULL;
+        exec_job(w, next);
+    }
+    w->busy = 0;
+}
+
+int worker_busy(const SynthWorker *w) {
+    return w->busy;
 }
 
 void worker_request_stop(SynthWorker *w) {
     atomic_store(&w->stop_requested, 1);
-    engine_stop(w->engine);
-    /* Drain queued (not yet started) jobs -- report stop for each. */
-    pthread_mutex_lock(&w->lock);
-    synth_job *j = w->head;
-    while (j) {
-        synth_job *next = j->next;
+    /* No ECI calls here: STOP can be dispatched from its audio callback. */
+    while (w->head) {
+        synth_job *j = w->head;
+        w->head = j->next;
         module_report_event_stop();
         marks_release_job(j->seq);
         synth_job_free(j);
-        j = next;
     }
-    w->head = w->tail = NULL;
-    pthread_mutex_unlock(&w->lock);
+    w->tail = NULL;
 }
 
 void worker_pause(SynthWorker *w) {
+    /* Speech Dispatcher resumes by submitting speech from the last mark. */
     atomic_store(&w->paused, 1);
-    engine_pause(w->engine, 1);
-}
-
-void worker_resume(SynthWorker *w) {
-    atomic_store(&w->paused, 0);
-    engine_pause(w->engine, 0);
+    atomic_store(&w->stop_requested, 1);
 }
 
 void worker_destroy(SynthWorker *w) {
-    if (!w) return;
-    atomic_store(&w->running, 0);
-    pthread_mutex_lock(&w->lock);
-    pthread_cond_broadcast(&w->cv);
-    pthread_mutex_unlock(&w->lock);
-    pthread_join(w->thread, NULL);
-    pthread_mutex_destroy(&w->lock);
-    pthread_cond_destroy(&w->cv);
     g_worker = NULL;
     free(w);
 }

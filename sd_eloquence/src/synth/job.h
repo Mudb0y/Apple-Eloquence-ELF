@@ -15,6 +15,8 @@
 
 #include <speech-dispatcher/spd_module_main.h>
 
+#include "../spd_session.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -48,6 +50,7 @@ typedef struct synth_job {
     struct synth_job *next;
     uint32_t           seq;
     SPDMessageType     msgtype;
+    SpdSettings        settings;
     synth_frame       *frames;
     size_t             n_frames;
     size_t             frames_cap;
